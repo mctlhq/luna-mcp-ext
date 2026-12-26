@@ -17,13 +17,15 @@ pub struct Envelope {
     pub message: Message,
 }
 
-#[derive(Deserialize)]
+/// Whatever a client put into the other fields, `id` must survive: the answer
+/// has to carry it. So a wrong `method` is kept as a shape, and of a repeated
+/// key the last one counts, as in the host.
+#[derive(Default)]
 pub struct Message {
     /// Absent in a client's response.
-    pub method: Option<String>,
+    pub method: Option<Shape>,
     /// Absent in a notification. The host lets only strings and integers in.
     pub id: Option<Value>,
-    #[serde(default)]
     pub params: Params,
 }
 
@@ -100,6 +102,42 @@ impl<'de> Deserialize<'de> for Shape {
             }
         }
         deserializer.deserialize_any(ShapeVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for Message {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Field {
+            Method,
+            Id,
+            Params,
+            #[serde(other)]
+            Unknown,
+        }
+        struct MessageVisitor;
+        impl<'de> Visitor<'de> for MessageVisitor {
+            type Value = Message;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON-RPC message")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Message, A::Error> {
+                let mut message = Message::default();
+                while let Some(field) = map.next_key()? {
+                    match field {
+                        Field::Method => message.method = Some(map.next_value()?),
+                        Field::Id => message.id = Some(map.next_value()?),
+                        Field::Params => message.params = map.next_value()?,
+                        Field::Unknown => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(message)
+            }
+        }
+        deserializer.deserialize_map(MessageVisitor)
     }
 }
 

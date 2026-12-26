@@ -82,6 +82,12 @@ fn answer(envelope: Envelope, device: &dyn Device) -> Option<Value> {
     // Without an id it is a notification: `notifications/initialized`,
     // `notifications/cancelled` and unknown ones need no action here.
     let id = message.id?;
+    let Shape::Text(method) = method else {
+        return Some(failure(
+            id,
+            error(INVALID_REQUEST, "method must be a string"),
+        ));
+    };
     if envelope.protocol_version != PROTOCOL_VERSION {
         return Some(failure(
             id,
@@ -321,6 +327,29 @@ mod tests {
         ] {
             assert_eq!(request(method, params)["error"]["code"], code, "{method}");
         }
+    }
+
+    #[test]
+    fn a_malformed_message_keeps_its_id() {
+        let raw = |message: &str| {
+            let input =
+                format!(r#"{{"protocol_version":"{PROTOCOL_VERSION}","message":{message}}}"#);
+            serde_json::from_slice::<Value>(&handle(input.as_bytes(), &fixture())).unwrap()
+        };
+        for method in ["5", "null", "{}", "[]", "true"] {
+            let reply = raw(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":{method}}}"#));
+            assert_eq!(reply["message"]["id"], 1, "{method}");
+            assert_eq!(reply["message"]["error"]["code"], INVALID_REQUEST);
+            // Without an id there is nobody to answer.
+            let reply = raw(&format!(r#"{{"jsonrpc":"2.0","method":{method}}}"#));
+            assert_eq!(reply, json!({"type":"accepted"}), "{method}");
+        }
+        // Of a repeated key the last one counts.
+        let reply = raw(r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"nope","method":"ping"}"#);
+        assert_eq!(
+            reply["message"],
+            json!({"jsonrpc":"2.0","id":2,"result":{}})
+        );
     }
 
     #[test]

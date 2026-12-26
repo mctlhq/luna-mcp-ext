@@ -97,6 +97,9 @@ async function launch({ program = binary, expect = "listening", lunaPort } = {})
   const started = running = { child, log: "", api: `http://127.0.0.1:${lunaPort}/api` };
   let exited = false;
   child.once("exit", () => { exited = true; });
+  // Without a listener a program that cannot start ends this process at once,
+  // and the token stays on the disk.
+  child.once("error", (error) => { exited = true; started.log += `cannot start ${program}: ${error.message}`; });
   for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { started.log += chunk; allLogs += chunk; });
   const plain = () => started.log.replace(/\x1b\[[0-9;]*m/g, "");
   const ready = {
@@ -120,7 +123,7 @@ async function stop() {
   if (!running) return;
   const { child } = running;
   running = undefined;
-  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
   const gone = new Promise((done) => child.once("exit", done));
   child.kill("SIGTERM");
   const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
@@ -249,6 +252,10 @@ try {
     assert.deepEqual([unknown.id, unknown.error.code], ["u", -32601]);
     const broken = await post(port, "{");
     assert.deepEqual([broken.status, (await broken.json()).error.code], [400, -32700]);
+    const typeless = await post(port, { jsonrpc: "2.0", id: 1, method: 5 });
+    assert.deepEqual([typeless.status, (await typeless.json()).error.code], [400, -32600]);
+    const repeated = await post(port, '{"jsonrpc":"2.0","id":1,"method":"nope","method":"ping"}');
+    assert.deepEqual([repeated.status, await repeated.json()], [200, { jsonrpc: "2.0", id: 1, result: {} }]);
     const note = await post(port, { jsonrpc: "2.0", method: "notifications/initialized" });
     assert.deepEqual([note.status, await note.text()], [202, ""]);
     assert.equal((await fetch(url(port), { headers: { authorization: `Bearer ${token}` } })).status, 405);
@@ -290,7 +297,7 @@ try {
       const reply = await post(port);
       assert.equal(reply.status, 503);
       assert.ok(!("result" in await reply.json()));
-      await assert.rejects(connect(port));
+      await assert.rejects(connect(port), (error) => error.code === 503);
       await lunaStillWorks();
       await stop();
     }
@@ -428,8 +435,9 @@ try {
   });
 
   await step("A5-log", "no token in any log line of any host started above", async () => {
-    // Not `assert.ok(!allLogs...)` with the text: a failure must not print it.
-    assert.equal(allLogs.length > 1000 && !allLogs.includes(token), true, "the token is in the log");
+    assert.ok(allLogs.length > 1000, `only ${allLogs.length} characters were logged, too few to judge`);
+    // A plain boolean: a failure must not print the log.
+    assert.equal(allLogs.includes(token), false, "the token is in the log");
   });
 } finally {
   await stop();
