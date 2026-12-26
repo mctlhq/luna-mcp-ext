@@ -1,0 +1,25 @@
+name: Codex PR review
+
+# The reviewer and its safety model live in
+# mctlhq/.github/.github/workflows/codex-review.yml.
+#
+# pull_request_target on purpose: this file, and the conventions below, are then
+# read from the default branch, so a pull request cannot rewrite them. PR code
+# is never checked out. No workflow-level concurrency: the reusable job has its
+# own group.
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+jobs:
+  codex-review:
+    uses: mctlhq/.github/.github/workflows/codex-review.yml@main
+    permissions:
+      contents: read
+      pull-requests: write
+    with:
+      conventions: |
+        This is an MCP server compiled to a sandboxed WASM module; its host lives in mctlhq/luna. Focus on: the ABI in contract/ABI.md (any change of meaning needs a new version), no import except luna_v1.device_info, input that can trap the module or exhaust its fuel, MCP 2025-11-25 conformance (invalid tool arguments giving -32602 and a sentence as text content are deliberate), and acceptance checks that would pass without proving their claim.
