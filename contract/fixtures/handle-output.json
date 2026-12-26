@@ -1,0 +1,17 @@
+{
+  "type": "response",
+  "message": {
+    "jsonrpc": "2.0",
+    "id": 7,
+    "result": {
+      "content": [{"type":"text","text":"yandexmidi, aarch64. Luna работает 120 секунд."}],
+      "structuredContent": {
+        "model": "yandexmidi",
+        "architecture": "aarch64",
+        "features": ["led.ring.rgb"],
+        "uptime_s": 120
+      },
+      "isError": false
+    }
+  }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "luna-mcp-guest"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "MCP server for Luna, compiled to a sandboxed WASM module"
+
+[lib]
+name = "mcp"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Builds the second module that the replacement test swaps in.
+test-version = []
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }

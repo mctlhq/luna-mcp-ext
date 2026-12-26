@@ -1,0 +1,4 @@
+{
+  "protocol_version": "2025-11-25",
+  "message": {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"station_status","arguments":{}}}
+}
