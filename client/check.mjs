@@ -97,6 +97,8 @@ async function launch({ program = binary, expect = "listening", lunaPort } = {})
   const started = running = { child, log: "", api: `http://127.0.0.1:${lunaPort}/api` };
   let exited = false;
   child.once("exit", () => { exited = true; });
+  // Unlike "exit", "close" comes after the last output has been read.
+  started.closed = new Promise((done) => child.once("close", done));
   // Without a listener a program that cannot start ends this process at once,
   // and the token stays on the disk.
   child.once("error", (error) => { exited = true; started.log += `cannot start ${program}: ${error.message}`; });
@@ -121,13 +123,12 @@ async function launch({ program = binary, expect = "listening", lunaPort } = {})
 
 async function stop() {
   if (!running) return;
-  const { child } = running;
+  const { child, closed } = running;
   running = undefined;
-  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
-  const gone = new Promise((done) => child.once("exit", done));
-  child.kill("SIGTERM");
+  if (child.pid === undefined) return;
+  child.kill("SIGTERM"); // does nothing when the host has already gone
   const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
-  await gone;
+  await closed;
   clearTimeout(timer);
 }
 
@@ -150,8 +151,28 @@ function post(port, body = CALL, headers = {}) {
   return fetch(url(port), { method: "POST", headers: all, body: typeof body === "string" ? body : JSON.stringify(body) });
 }
 
-async function refusesConnections(port) {
-  await assert.rejects(post(port), (error) => error.cause?.code === "ECONNREFUSED");
+// The extension starts in the background, after Luna is ready, and a host that
+// has nothing to start does not say so. So watch the port far longer than a
+// start takes (A2 measures that: tens of milliseconds).
+async function staysClosed(port) {
+  for (const end = performance.now() + 1000; performance.now() < end; await sleep(50)) {
+    await assert.rejects(post(port), (error) => error.cause?.code === "ECONNREFUSED");
+  }
+}
+
+// A correct answer with the station's data: 200 alone could be a tool error.
+async function serves(reply) {
+  assert.equal(reply.status, 200);
+  const { result } = await reply.json();
+  assert.equal(result.isError, false);
+  assert.equal(result.structuredContent.architecture, "aarch64");
+}
+
+// The host logs before it answers, but the pipe may deliver the line later.
+async function logged(pattern, name) {
+  for (const end = performance.now() + 2000; !pattern.test(running.log); await sleep(10)) {
+    assert.ok(performance.now() < end, `${name}: the log has no ${pattern}`);
+  }
 }
 
 async function lunaStillWorks() {
@@ -214,7 +235,7 @@ try {
     for (const enabled of [undefined, false]) {
       if (enabled === false) configure(port, { enabled });
       await launch({ expect: isLuna ? "luna" : "disabled" });
-      await refusesConnections(port);
+      await staysClosed(port);
       await lunaStillWorks();
       measured.rssDisabledKb ??= rssKb();
       measured.startDisabledMs ??= Math.round(running.startMs);
@@ -223,7 +244,7 @@ try {
     if (options.off) {
       configure(port);
       await launch({ program: resolve(options.off), expect: "luna" });
-      await refusesConnections(port);
+      await staysClosed(port);
       await lunaStillWorks();
       measured.rssWithoutFeatureKb = rssKb();
       measured.startWithoutFeatureMs = Math.round(running.startMs);
@@ -272,9 +293,16 @@ try {
     }
     // The position of memory growth inside a fuel slice must not matter.
     for (let length = 1; length < 60_000; length += 211) {
-      const reply = await post(port, { jsonrpc: "2.0", id: "x".repeat(length), method: "ping" });
-      assert.equal(reply.status, 200, `id of ${length} characters`);
-      assert.equal((await reply.json()).id.length, length);
+      const reply = await post(port, { ...CALL, params: { ...CALL.params, _meta: { x: "x".repeat(length) } } });
+      assert.equal(reply.status, 200, `text of ${length} characters`);
+      assert.equal((await reply.json()).result.isError, false);
+    }
+    // The longest answer with the longest id fits; a longer id is refused.
+    for (const [length, status] of [[1024, 200], [1025, 400], [65_400, 400]]) {
+      const reply = await post(port, { jsonrpc: "2.0", id: "x".repeat(length), method: "tools/list" });
+      assert.equal(reply.status, status, `id of ${length} characters`);
+      if (status === 200) assert.equal((await reply.json()).id.length, length);
+      else assert.equal((await reply.json()).error.code, -32600);
     }
     if (!isLuna) {
       rmSync(join(root, "station.json"));
@@ -368,14 +396,14 @@ try {
         assert.ok(took < 3000, `${name} took ${took} ms`);
         if (name === "loop") measured.loopMs = Math.round(took);
       }
-      assert.match(running.log, reason, name);
+      await logged(reason, name);
       await lunaStillWorks();
       await stop();
     }
     install("mcp.wasm");
     configure(port);
     await launch();
-    assert.equal((await post(port)).status, 200);
+    await serves(await post(port));
   });
 
   await step("A7", `overload and a series of ${options.requests} requests`, async () => {
@@ -398,8 +426,9 @@ try {
     if (before) assert.ok(after.VmRSS - before.VmRSS < 8192, `memory grew by ${after.VmRSS - before.VmRSS} KiB`);
     const burst = await Promise.all(Array.from({ length: 200 }, async () => {
       const reply = await post(port);
-      await reply.arrayBuffer();
       assert.equal(reply.headers.get("retry-after"), reply.status === 503 ? "1" : null);
+      if (reply.status === 503) await reply.arrayBuffer();
+      else await serves(reply);
       return reply.status;
     }));
     const served = burst.filter((status) => status === 200).length;
@@ -408,7 +437,7 @@ try {
     measured.rssAfterBurstKb = rssKb();
     if (before) assert.ok(measured.rssAfterBurstKb.VmRSS - before.VmRSS < 16384);
     else measured.memoryCheck = "NOT RUN: resident memory is read from /proc";
-    assert.equal((await post(port)).status, 200);
+    await serves(await post(port));
     await lunaStillWorks();
   });
 
@@ -421,7 +450,7 @@ try {
       await stop();
       configure(port, { enabled: false });
       await launch({ expect: isLuna ? "luna" : "disabled" });
-      await refusesConnections(port);
+      await staysClosed(port);
       await lunaStillWorks();
       await stop();
       copyFileSync(join(root, "mcp.wasm.previous"), join(root, "mcp.wasm"));

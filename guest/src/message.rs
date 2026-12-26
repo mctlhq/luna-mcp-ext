@@ -46,6 +46,10 @@ pub enum Params {
 }
 
 /// Every parameter that any supported method looks at.
+///
+/// `task` is skipped on purpose. MCP 2025-11-25, "Task Support and Handling": a
+/// receiver that does not declare the task capability MUST process the request
+/// normally and ignore the task metadata.
 #[derive(Default)]
 pub struct Fields {
     pub name: Option<Shape>,
@@ -53,7 +57,13 @@ pub struct Fields {
     pub cursor: Option<Shape>,
     pub protocol_version: Option<Shape>,
     pub capabilities: Option<Shape>,
-    pub client_info: Option<Shape>,
+    /// Whether `clientInfo` has the text fields that MCP requires.
+    pub client_info: Option<Implementation>,
+}
+
+/// `clientInfo`: only its validity matters, nobody reads the names.
+pub struct Implementation {
+    pub valid: bool,
 }
 
 /// Visitor methods for everything that is neither an object nor a string.
@@ -141,6 +151,42 @@ impl<'de> Deserialize<'de> for Message {
     }
 }
 
+impl<'de> Deserialize<'de> for Implementation {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Field {
+            Name,
+            Version,
+            #[serde(other)]
+            Unknown,
+        }
+        struct ImplementationVisitor;
+        impl<'de> Visitor<'de> for ImplementationVisitor {
+            type Value = Implementation;
+            other!(Implementation { valid: false });
+            fn visit_str<E>(self, _: &str) -> Result<Implementation, E> {
+                Ok(Implementation { valid: false })
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Implementation, A::Error> {
+                let (mut name, mut version) = (false, false);
+                while let Some(field) = map.next_key()? {
+                    let is_text = matches!(map.next_value()?, Shape::Text(_));
+                    match field {
+                        Field::Name => name = is_text,
+                        Field::Version => version = is_text,
+                        Field::Unknown => {}
+                    }
+                }
+                Ok(Implementation {
+                    valid: name && version,
+                })
+            }
+        }
+        deserializer.deserialize_any(ImplementationVisitor)
+    }
+}
+
 #[derive(Deserialize)]
 enum Key {
     #[serde(rename = "name")]
@@ -171,14 +217,17 @@ impl<'de> Deserialize<'de> for Params {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Params, A::Error> {
                 let mut fields = Fields::default();
                 while let Some(key) = map.next_key()? {
+                    if let Key::ClientInfo = key {
+                        fields.client_info = Some(map.next_value()?);
+                        continue;
+                    }
                     let field = match key {
                         Key::Name => &mut fields.name,
                         Key::Arguments => &mut fields.arguments,
                         Key::Cursor => &mut fields.cursor,
                         Key::ProtocolVersion => &mut fields.protocol_version,
                         Key::Capabilities => &mut fields.capabilities,
-                        Key::ClientInfo => &mut fields.client_info,
-                        Key::Unknown => {
+                        Key::ClientInfo | Key::Unknown => {
                             map.next_value::<IgnoredAny>()?;
                             continue;
                         }

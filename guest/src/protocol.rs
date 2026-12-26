@@ -130,22 +130,13 @@ fn dispatch(method: &str, params: &Fields, device: &dyn Device) -> Result<Value,
 }
 
 fn initialize(params: &Fields) -> Result<Value, RpcError> {
-    let valid = matches!(
-        (
-            &params.protocol_version,
-            &params.capabilities,
-            &params.client_info
-        ),
-        (
-            Some(Shape::Text(_)),
-            Some(Shape::Object { .. }),
-            Some(Shape::Object { .. })
-        )
-    );
+    let valid = matches!(params.protocol_version, Some(Shape::Text(_)))
+        && matches!(params.capabilities, Some(Shape::Object { .. }))
+        && params.client_info.as_ref().is_some_and(|info| info.valid);
     if !valid {
         return Err(error(
             INVALID_PARAMS,
-            "protocolVersion, capabilities and clientInfo are required",
+            "protocolVersion, capabilities and clientInfo with name and version are required",
         ));
     }
     // Whatever the client asked for, this is the only revision offered. A
@@ -299,6 +290,31 @@ mod tests {
     }
 
     #[test]
+    fn initialize_requires_a_complete_client_info() {
+        for (info, valid) in [
+            (
+                json!({"name":"t","version":"1","title":"T","icons":[]}),
+                true,
+            ),
+            (json!({}), false),
+            (json!({"name":"t"}), false),
+            (json!({"version":"1"}), false),
+            (json!({"name":5,"version":"1"}), false),
+            (json!({"name":"t","version":null}), false),
+            (json!("t"), false),
+            (json!([]), false),
+        ] {
+            let reply = request(
+                "initialize",
+                json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":info}),
+            );
+            let code = &reply["error"]["code"];
+            assert_eq!(code.is_null(), valid, "{info}");
+            assert!(valid || *code == INVALID_PARAMS);
+        }
+    }
+
+    #[test]
     fn reports_protocol_errors() {
         for (method, params, code) in [
             ("nope", json!({}), METHOD_NOT_FOUND),
@@ -358,7 +374,7 @@ mod tests {
             serde_json::from_str::<Value>(&format!("{}{}", "[".repeat(120), "]".repeat(120)));
         let reply = request(
             "tools/call",
-            json!({"_meta":{"a":[1,{"b":null}],"deep":deep.unwrap()},"name":TOOL,"task":true}),
+            json!({"_meta":{"a":[1,{"b":null}],"deep":deep.unwrap()},"name":TOOL,"task":{"ttl":1000}}),
         );
         assert_eq!(reply["result"]["isError"], false);
         // A client's response is taken without an answer.
