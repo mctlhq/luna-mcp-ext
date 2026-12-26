@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::message::{Envelope, Fields, Params, Shape};
+use crate::message::{Envelope, Fields, Meta, Params, Shape};
 
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
 pub const VERSION: &str = if cfg!(feature = "test-version") {
@@ -96,6 +96,10 @@ fn answer(envelope: Envelope, device: &dyn Device) -> Option<Value> {
     }
     let result = match message.params {
         Params::Absent => dispatch(&method, &Fields::default(), device),
+        Params::Object(Fields {
+            meta: Some(Meta { valid: false }),
+            ..
+        }) => Err(error(INVALID_PARAMS, "invalid _meta")),
         Params::Object(params) => dispatch(&method, &params, device),
         Params::Other => Err(error(INVALID_PARAMS, "params must be an object")),
     };
@@ -131,7 +135,7 @@ fn dispatch(method: &str, params: &Fields, device: &dyn Device) -> Result<Value,
 
 fn initialize(params: &Fields) -> Result<Value, RpcError> {
     let valid = matches!(params.protocol_version, Some(Shape::Text(_)))
-        && matches!(params.capabilities, Some(Shape::Object { .. }))
+        && params.capabilities.as_ref().is_some_and(|c| c.valid)
         && params.client_info.as_ref().is_some_and(|info| info.valid);
     if !valid {
         return Err(error(
@@ -311,6 +315,61 @@ mod tests {
             let code = &reply["error"]["code"];
             assert_eq!(code.is_null(), valid, "{info}");
             assert!(valid || *code == INVALID_PARAMS);
+        }
+    }
+
+    #[test]
+    fn initialize_requires_well_formed_capabilities() {
+        for (capabilities, valid) in [
+            (json!({}), true),
+            (
+                json!({"roots":{"listChanged":true},"sampling":{},"tasks":{}}),
+                true,
+            ),
+            (json!({"fromTheFuture":true}), true),
+            (json!({"roots":false}), false),
+            (json!({"sampling":{},"elicitation":null}), false),
+            (json!({"experimental":[]}), false),
+            (json!([]), false),
+            (json!("roots"), false),
+        ] {
+            let reply = request(
+                "initialize",
+                json!({"protocolVersion":"2025-11-25","capabilities":capabilities,"clientInfo":{"name":"t","version":"1"}}),
+            );
+            assert_eq!(reply["error"].is_null(), valid, "{capabilities}");
+        }
+    }
+
+    #[test]
+    fn meta_is_checked_in_every_request() {
+        for (meta, valid) in [
+            (json!({}), true),
+            (
+                json!({"progressToken":"a","any.key/x":[1,{"b":null}]}),
+                true,
+            ),
+            (json!({"progressToken":7}), true),
+            (json!({"progressToken":{}}), false),
+            (json!({"progressToken":null}), false),
+            (json!(5), false),
+            (json!([]), false),
+            (json!("x"), false),
+            (json!(null), false),
+        ] {
+            for (method, mut params) in [
+                ("ping", json!({})),
+                ("tools/list", json!({})),
+                ("tools/call", json!({"name":TOOL})),
+                (
+                    "initialize",
+                    json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}),
+                ),
+            ] {
+                params["_meta"] = meta.clone();
+                let reply = request(method, params);
+                assert_eq!(reply["error"].is_null(), valid, "{method} {meta}");
+            }
         }
     }
 

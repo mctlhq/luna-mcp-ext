@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 // Acceptance check of the MCP extension with the official MCP client.
 //
-//   node client/check.mjs --host stand|luna --binary <path> [--off <path>] [--requests 1000] [--report out.json]
+//   node client/check.mjs --host stand|luna --binary <path> [--off <path>, needed for luna] [--requests 1000] [--report out.json]
 //
 // Starts the host on free loopback ports with a temporary data directory and a
 // token made for this run, checks A1-A7 and A9, stops everything it started.
 // With `--host luna` run it where no other Luna is running: Luna replaces an
 // older instance of itself on the same machine.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -26,25 +27,37 @@ const { values: options } = parseArgs({
   },
 });
 assert.ok(["stand", "luna"].includes(options.host) && options.binary, "usage: --host stand|luna --binary <path>");
+assert.ok(options.host === "stand" || options.off, "--host luna needs --off <Luna built without wasm-plugins>");
+if (options.report) rmSync(options.report, { force: true }); // no old result after a failed run
 const binary = resolve(options.binary);
 const isLuna = options.host === "luna";
 const dist = join(dirname(fileURLToPath(import.meta.url)), "..", "dist");
 const root = mkdtempSync(join(tmpdir(), "luna-mcp-check-"));
 const token = randomBytes(32).toString("base64url");
+// As long as the real one. A host must not log it either: in practice it would be
+// an old token or one of another service.
+const wrongToken = randomBytes(32).toString("base64url");
 const hostile = (name) => readFileSync(join(dist, "hostile", `${name}.wasm`));
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const results = {};
-const measured = { host: options.host, platform: `${process.platform}-${process.arch}` };
+const sdk = JSON.parse(readFileSync(new URL("node_modules/@modelcontextprotocol/sdk/package.json", import.meta.url), "utf8")).version;
+const measured = { sdk, host: options.host, platform: `${process.platform}-${process.arch}` };
 let running;
-let allLogs = "";
+// One buffer per stream of every host: chunks of two streams may alternate, and
+// a token cut in two by the other stream would go unnoticed.
+const allLogs = [];
+// What a host printed goes to the terminal only through this.
+const redact = (value) => String(value).replaceAll(token, "<token>").replaceAll(wrongToken, "<wrong token>");
 
-// Leave neither the host nor the token behind when the check is interrupted.
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.once(signal, () => {
+// Leave neither the host nor the token behind, whatever ends this process.
+process.on("exit", () => {
   running?.child.kill("SIGKILL");
   rmSync(root, { recursive: true, force: true });
-  process.exit(130);
 });
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]) process.once(signal, () => process.exit(130));
+// The reader of the output may go away, for example `| head`.
+for (const stream of [process.stdout, process.stderr]) stream.on("error", () => {});
 
 const STATES = [
   { model: "yandexmidi", architecture: "aarch64", features: ["led.ring.rgb"], uptime_s: 120 },
@@ -67,7 +80,7 @@ function install(module) {
 }
 
 function configure(port, changes = {}) {
-  const config = { enabled: true, permissions: '["device.read"]', sha256: sha256(readFileSync(join(root, "mcp.wasm"))), ...changes };
+  const config = { enabled: true, permissions: '["device.read"]', clientPermissions: '["device.read"]', sha256: sha256(readFileSync(join(root, "mcp.wasm"))), ...changes };
   writeFileSync(join(root, "wasm-extensions.toml"), `[mcp]
 enabled = ${config.enabled}
 listen = "127.0.0.1:${port}"
@@ -75,7 +88,7 @@ module = "mcp.wasm"
 sha256 = "${config.sha256}"
 id = "mctl.luna-mcp"
 permissions = ${config.permissions}
-clients = [{ name = "check", token_file = "mcp.token", permissions = ["device.read"] }]
+clients = [{ name = "check", token_file = "mcp.token", permissions = ${config.clientPermissions} }]
 `, { mode: 0o600 });
 }
 
@@ -94,15 +107,21 @@ async function launch({ program = binary, expect = "listening", lunaPort } = {})
   const args = isLuna ? ["--listen", `127.0.0.1:${lunaPort}`, "--data-dir", root, "--model", "yandexmidi"] : [root];
   const begin = performance.now();
   const child = spawn(program, args, { stdio: ["ignore", "pipe", "pipe"], env: { PATH: process.env.PATH, HOME: root, NO_COLOR: "1" } });
-  const started = running = { child, log: "", api: `http://127.0.0.1:${lunaPort}/api` };
+  const started = running = { child, log: "", lunaPort, api: `http://127.0.0.1:${lunaPort}/api` };
   let exited = false;
   child.once("exit", () => { exited = true; });
   // Unlike "exit", "close" comes after the last output has been read.
   started.closed = new Promise((done) => child.once("close", done));
+  started.exited = new Promise((done) => child.once("exit", done));
   // Without a listener a program that cannot start ends this process at once,
   // and the token stays on the disk.
   child.once("error", (error) => { exited = true; started.log += `cannot start ${program}: ${error.message}`; });
-  for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { started.log += chunk; allLogs += chunk; });
+  for (const stream of [child.stdout, child.stderr]) {
+    const buffer = { text: "" };
+    allLogs.push(buffer);
+    stream.setEncoding("utf8");
+    stream.on("data", (chunk) => { started.log += chunk; buffer.text += chunk; });
+  }
   const plain = () => started.log.replace(/\x1b\[[0-9;]*m/g, "");
   const ready = {
     listening: () => /MCP extension listening/.test(plain()),
@@ -121,15 +140,64 @@ async function launch({ program = binary, expect = "listening", lunaPort } = {})
   return started;
 }
 
+async function within(ms, promise) {
+  let timer;
+  const late = new Promise((done) => { timer = setTimeout(() => done(false), ms); });
+  try {
+    return await Promise.race([promise.then(() => true), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function stop() {
   if (!running) return;
-  const { child, closed } = running;
+  // `running` stays set until the end, so that a signal can still kill the host.
+  const { child, exited, closed } = running;
+  let clean = true;
+  if (child.pid !== undefined) {
+    child.kill("SIGTERM"); // does nothing when the host has already gone
+    if (!await within(5000, exited)) {
+      child.kill("SIGKILL");
+      await exited;
+    }
+    clean = await within(2000, closed);
+    child.stdout.destroy();
+    child.stderr.destroy();
+  }
   running = undefined;
-  if (child.pid === undefined) return;
-  child.kill("SIGTERM"); // does nothing when the host has already gone
-  const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
-  await closed;
-  clearTimeout(timer);
+  assert.ok(clean, "the host left a process behind that holds its output");
+}
+
+// Every TCP address the host listens on, as "address:port".
+function listeners() {
+  const { pid } = running.child;
+  if (process.platform !== "linux") {
+    // lsof exits with 1 when there is nothing to show.
+    let out = "";
+    try {
+      out = execFileSync("lsof", ["-nP", "-a", "-p", String(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    } catch (error) {
+      if (error.status !== 1) throw error;
+    }
+    return out.split("\n").filter((line) => line.startsWith("n")).map((line) => line.slice(1)).sort();
+  }
+  const sockets = new Set(readdirSync(`/proc/${pid}/fd`).flatMap((fd) => {
+    try { return [readlinkSync(`/proc/${pid}/fd/${fd}`)]; } catch { return []; } // closed meanwhile
+  }));
+  return ["tcp", "tcp6"].flatMap((table) => readFileSync(`/proc/net/${table}`, "utf8").trim().split("\n").slice(1)
+    .map((line) => line.trim().split(/\s+/))
+    .filter((fields) => fields[3] === "0A" && sockets.has(`socket:[${fields[9]}]`))
+    .map((fields) => {
+      const [address, port] = fields[1].split(":");
+      const ip = table === "tcp" ? address.match(/../g).reverse().map((byte) => parseInt(byte, 16)).join(".") : `[${address}]`;
+      return `${ip}:${parseInt(port, 16)}`;
+    })).sort();
+}
+
+function listensOnlyOn(...ports) {
+  if (isLuna) ports.push(running.lunaPort);
+  assert.deepEqual(listeners(), ports.map((port) => `127.0.0.1:${port}`).sort());
 }
 
 const url = (port) => new URL(`http://127.0.0.1:${port}/extensions/mcp`);
@@ -158,6 +226,18 @@ async function staysClosed(port) {
   for (const end = performance.now() + 1000; performance.now() < end; await sleep(50)) {
     await assert.rejects(post(port), (error) => error.cause?.code === "ECONNREFUSED");
   }
+  // A host that has exited refuses connections as well.
+  assert.deepEqual([running.child.exitCode, running.child.signalCode], [null, null], "the host has exited");
+  // Nor may it listen on a port that nobody asked about.
+  listensOnlyOn();
+}
+
+// The client sees this module version, and its tool works.
+async function reports(port, version) {
+  const client = await connect(port);
+  assert.equal(client.getServerVersion().version, version);
+  assert.equal((await client.callTool({ name: "station_status", arguments: {} })).isError, false);
+  await client.close();
 }
 
 // A correct answer with the station's data: 200 alone could be a tool error.
@@ -180,9 +260,9 @@ async function lunaStillWorks() {
   for (const path of ["/device", "/plugins", "/settings"]) {
     assert.equal((await fetch(running.api + path)).status, 200, path);
   }
-  // The main listener, which may face the LAN, never gets the new route.
-  const probe = await fetch(running.api.replace("/api", "/extensions/mcp"), { method: "POST", headers: { authorization: `Bearer ${token}` } });
-  assert.equal(probe.status, 404);
+  // The main listener, which may face the LAN, never gets the new route. This is
+  // the same complete request that the extension's own listener answers.
+  assert.equal((await post(running.lunaPort)).status, 404);
 }
 
 function rssKb() {
@@ -194,12 +274,12 @@ function rssKb() {
 async function step(id, title, run) {
   try {
     await run();
+    await stop();
     results[id] = "PASS";
   } catch (error) {
     results[id] = "FAIL";
-    console.error(error);
-  } finally {
-    await stop();
+    console.error(redact(error?.stack ?? error));
+    await stop().catch((problem) => console.error(redact(problem.message)));
   }
   console.log(`${id} ${results[id]} ${title}`);
 }
@@ -241,7 +321,8 @@ try {
       measured.startDisabledMs ??= Math.round(running.startMs);
       await stop();
     }
-    if (options.off) {
+    if (!options.off) measured.featureCheck = "NOT RUN: the stand has no build without the feature";
+    else {
       configure(port);
       await launch({ program: resolve(options.off), expect: "luna" });
       await staysClosed(port);
@@ -255,6 +336,7 @@ try {
     configure(port);
     await launch();
     measured.startMs = Math.round(running.startMs);
+    listensOnlyOn(port);
     const client = await connect(port);
     assert.deepEqual(client.getServerVersion(), { name: "luna-mcp", title: "Luna", version: "0.1.0" });
     assert.deepEqual(client.getServerCapabilities(), { tools: {} });
@@ -291,6 +373,16 @@ try {
       assert.equal(reply.status, 200, name);
       assert.equal((await reply.json()).result.isError, false, name);
     }
+    const manyKeys = (entry) => Object.fromEntries(Array.from({ length: 5200 }, (_, i) => [`k${i}`, entry]));
+    for (const [name, params] of Object.entries({
+      capabilities: { capabilities: manyKeys("x") }, clientInfo: { clientInfo: { name: "t", version: "1", ...manyKeys("x") } },
+    })) {
+      const body = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "t", version: "1" }, ...params } };
+      assert.ok(JSON.stringify(body).length > 60_000);
+      const reply = await post(port, body, { "mcp-protocol-version": undefined });
+      assert.equal(reply.status, 200, `dense ${name}`);
+      assert.equal((await reply.json()).result.protocolVersion, "2025-11-25");
+    }
     // The position of memory growth inside a fuel slice must not matter.
     for (let length = 1; length < 60_000; length += 211) {
       const reply = await post(port, { ...CALL, params: { ...CALL.params, _meta: { x: "x".repeat(length) } } });
@@ -311,17 +403,28 @@ try {
       assert.equal(failed.structuredContent, undefined);
       await setState(STATES[0]);
     }
-    requireStatus(await client.callTool({ name: "station_status", arguments: {} }), STATES[0]);
+    const last = await client.callTool({ name: "station_status", arguments: {} });
+    requireStatus(last, STATES[0]);
+    if (isLuna) {
+      await sleep(1100);
+      const later = await client.callTool({ name: "station_status", arguments: {} });
+      assert.ok(later.structuredContent.uptime_s > last.structuredContent.uptime_s, "the uptime stands still");
+    }
     await client.close();
     await lunaStillWorks();
   });
 
   await step("A3", "an incompatible or missing module is an error, Luna goes on", async () => {
     const bytes = readFileSync(join(dist, "mcp.wasm"));
-    for (const [module, changes] of [[hostile("abi9"), {}], [bytes, { sha256: "0".repeat(64) }], [null, {}]]) {
+    for (const [module, changes, reason] of [
+      [hostile("abi9"), {}, /module ABI 9 is not supported/],
+      [bytes, { sha256: "0".repeat(64) }, /checksum does not match/],
+      [null, {}, /open mcp\.module/],
+    ]) {
       if (module) { install(module); configure(port, changes); } else rmSync(join(root, "mcp.wasm"));
-      const { log } = await launch();
-      assert.match(log, /WASM extension is unavailable/);
+      await launch();
+      await logged(/WASM extension is unavailable/, "A3");
+      await logged(reason, "A3");
       const reply = await post(port);
       assert.equal(reply.status, 503);
       assert.ok(!("result" in await reply.json()));
@@ -336,10 +439,7 @@ try {
       install(module);
       configure(port);
       await launch();
-      const client = await connect(port);
-      assert.equal(client.getServerVersion().version, version);
-      assert.equal((await client.callTool({ name: "station_status", arguments: {} })).isError, false);
-      await client.close();
+      await reports(port, version);
       await stop();
       assert.equal(sha256(readFileSync(binary)), measured.hostSha256);
     }
@@ -347,24 +447,41 @@ try {
 
   await step("A5", "strangers and forbidden access are refused", async () => {
     await launch();
+    const bearer = (value) => ({ authorization: `Bearer ${value}` });
     for (const [headers, status] of [
-      [{ authorization: undefined }, 401], [{ authorization: "Bearer " + "x".repeat(43) }, 401],
+      [{ authorization: undefined }, 401], [bearer(wrongToken), 401],
+      [bearer(token[0]), 401], [bearer(token.slice(0, -1)), 401], [bearer(`${token}x`), 401],
       [{ origin: "https://evil.example" }, 403], [{ origin: "null" }, 403],
-    ]) assert.equal((await post(port, CALL, headers)).status, status);
+      [{ "mcp-protocol-version": "2024-11-05" }, 400], [{ accept: "application/json" }, 406], [{ "content-type": "text/plain" }, 415],
+    ]) assert.equal((await post(port, CALL, headers)).status, status, redact(JSON.stringify(headers)));
+    // DNS rebinding. fetch() drops a Host header, node:http sends it.
+    for (const [host, status] of [[`127.0.0.1:${port}`, 200], [`evil.example:${port}`, 403]]) {
+      const actual = await new Promise((done, fail) => {
+        const body = JSON.stringify(CALL);
+        request(url(port), { method: "POST", agent: false, headers: {
+          host, ...bearer(token), "content-type": "application/json", "content-length": Buffer.byteLength(body),
+          accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-11-25",
+        } }, (reply) => reply.resume().once("end", () => done(reply.statusCode))).once("error", fail).end(body);
+      });
+      assert.equal(actual, status, host);
+    }
     await stop();
-    configure(port, { permissions: "[]" });
-    await launch();
-    const client = await connect(port);
-    const denied = await client.callTool({ name: "station_status", arguments: {} });
-    assert.equal(denied.isError, true);
-    assert.match(denied.content[0].text, /device\.read/);
-    assert.ok(!JSON.stringify(denied).includes("yandexmidi"));
-    await client.close();
-    await stop();
+    // Either missing permission is enough to refuse.
+    for (const changes of [{ permissions: "[]" }, { clientPermissions: "[]" }]) {
+      configure(port, changes);
+      await launch();
+      const client = await connect(port);
+      const denied = await client.callTool({ name: "station_status", arguments: {} });
+      assert.equal(denied.isError, true);
+      assert.match(denied.content[0].text, /device\.read/);
+      assert.ok(!JSON.stringify(denied).includes("yandexmidi"));
+      await client.close();
+      await stop();
+    }
     install(hostile("escape"));
     configure(port);
-    const { log } = await launch();
-    assert.match(log, /import that ABI v1 does not define/);
+    await launch();
+    await logged(/import that ABI v1 does not define/, "A5");
     assert.equal((await post(port)).status, 503);
   });
 
@@ -373,6 +490,7 @@ try {
     const lunaPort = await freePort();
     configure(lunaPort);
     await launch({ expect: "refused", lunaPort });
+    await logged(new RegExp(`bind 127\\.0\\.0\\.1:${lunaPort}`), "port");
     await lunaStillWorks();
   });
 
@@ -447,6 +565,7 @@ try {
       install("mcp-test-version.wasm");
       configure(port);
       await launch();
+      await reports(port, "0.1.1-test");
       await stop();
       configure(port, { enabled: false });
       await launch({ expect: isLuna ? "luna" : "disabled" });
@@ -456,21 +575,19 @@ try {
       copyFileSync(join(root, "mcp.wasm.previous"), join(root, "mcp.wasm"));
       configure(port);
       await launch();
-      const client = await connect(port);
-      assert.equal(client.getServerVersion().version, "0.1.0");
-      await client.close();
+      await reports(port, "0.1.0");
       await stop();
     }
   });
 
   await step("A5-log", "no token in any log line of any host started above", async () => {
-    assert.ok(allLogs.length > 1000, `only ${allLogs.length} characters were logged, too few to judge`);
+    const size = allLogs.reduce((sum, { text }) => sum + text.length, 0);
+    assert.ok(size > 1000, `only ${size} characters were logged, too few to judge`);
     // A plain boolean: a failure must not print the log.
-    assert.equal(allLogs.includes(token), false, "the token is in the log");
+    assert.equal(allLogs.some(({ text }) => text.includes(token) || text.includes(wrongToken)), false, "a token is in the log");
   });
 } finally {
   await stop();
-  rmSync(root, { recursive: true, force: true });
 }
 const report = { results, measured };
 if (options.report) writeFileSync(options.report, JSON.stringify(report, null, 2) + "\n");

@@ -14,43 +14,48 @@ here=$PWD
 luna=$(cd "${LUNA_DIR:-../luna}" && pwd)
 command -v cargo >/dev/null || PATH="$HOME/.cargo/bin:$PATH"
 report=dist/report-$mode.json
+# Cargo would put the programs into another directory, and old ones would run.
+unset CARGO_BUILD_TARGET
 mkdir -p dist
 rm -f "$report" # an old result must not outlive a failed run
 
 # The contract is copied so that both sides build alone. It must not drift.
 diff -r contract "$luna/wasm-host/contract"
 
-[ -d client/node_modules ] || (cd client && npm ci --ignore-scripts --no-audit --no-fund)
+stamp=client/node_modules/.checked
+if ! cmp -s client/package-lock.json "$stamp"; then
+    (cd client && npm ci --ignore-scripts --no-audit --no-fund)
+    cp client/package-lock.json "$stamp"
+fi
 scripts/build-guest.sh
 manifest=$luna/Cargo.toml
 # The tests prove the limits one by one; the client below proves the whole path.
 cargo test --quiet --locked --target-dir target
 cargo test --quiet --locked --manifest-path "$manifest" --target-dir "$luna/target" -p luna-wasm-host
+examples=$luna/target/release/examples
+rm -f "$examples/stand" "$examples/hostile_guests"
 cargo build --quiet --locked --release --manifest-path "$manifest" --target-dir "$luna/target" -p luna-wasm-host --examples
-"$luna/target/release/examples/hostile_guests" dist/hostile
+"$examples/hostile_guests" dist/hostile
 
 case $mode in
 stand)
-    node client/check.mjs --host stand --binary "$luna/target/release/examples/stand" --report "$report"
+    node client/check.mjs --host stand --binary "$examples/stand" --report "$report"
     ;;
 luna)
     if [ "$(uname -s)" = Linux ]; then
-        cargo build --quiet --locked --release --manifest-path "$manifest" -p luna-yandexmidi --target-dir "$luna/target/off"
-        cargo build --quiet --locked --release --manifest-path "$manifest" -p luna-yandexmidi --features wasm-plugins --target-dir "$luna/target/on"
         on=$luna/target/on/release/luna-yandexmidi
         off=$luna/target/off/release/luna-yandexmidi
+        rm -f "$on" "$off"
+        cargo build --quiet --locked --release --manifest-path "$manifest" -p luna-yandexmidi --target-dir "$luna/target/off"
+        cargo build --quiet --locked --release --manifest-path "$manifest" -p luna-yandexmidi --features wasm-plugins --target-dir "$luna/target/on"
         node client/check.mjs --host luna --binary "$on" --off "$off" --report "$report"
     else
         target=aarch64-unknown-linux-musl
         (
             cd "$luna"
-            cargo-zigbuild build --quiet --locked --release --target $target -p luna-yandexmidi --target-dir target/off &
-            other=$!
-            # Do not leave the second build behind after a failure or Ctrl-C.
-            trap 'kill "$other" 2>/dev/null || true' EXIT
-            trap 'exit 130' INT TERM HUP
+            rm -f "target/on/$target/release/luna-yandexmidi" "target/off/$target/release/luna-yandexmidi"
+            cargo-zigbuild build --quiet --locked --release --target $target -p luna-yandexmidi --target-dir target/off
             cargo-zigbuild build --quiet --locked --release --target $target -p luna-yandexmidi --features wasm-plugins --target-dir target/on
-            wait "$other"
         )
         docker run --rm --init --network none --memory 1g \
             -v "$luna/target:/luna:ro" -v "$here:/ext" -w /ext node:24-trixie-slim \

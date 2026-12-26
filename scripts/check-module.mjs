@@ -1,11 +1,22 @@
-// Fails when a guest module does not fit ABI v1: another import, a missing
-// export, or a wrong signature.
+// Fails when a guest module does not fit ABI v1: size, imports, exports with their
+// signatures, start function, memory and manifest. The host checks more, such as
+// the WebAssembly features in use; scripts/check.sh runs the module in it.
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 
 const [path] = process.argv.slice(2);
 const bytes = readFileSync(path);
+assert.ok(bytes.length <= 1024 * 1024, "the file is larger than 1 MiB");
 const module = new WebAssembly.Module(bytes);
+
+// A start function would run before any request. JavaScript does not show it, so
+// walk over the sections: id, length in LEB128, content.
+for (let at = 8; at < bytes.length;) {
+  assert.notEqual(bytes[at], 8, "the module has a start function");
+  let length = 0, shift = 0, byte;
+  do { byte = bytes[++at]; length += (byte & 0x7f) * 2 ** shift; shift += 7; } while (byte & 0x80);
+  at += 1 + length;
+}
 assert.deepEqual(WebAssembly.Module.imports(module), [
   { module: "luna_v1", name: "device_info", kind: "function" },
 ]);
@@ -28,10 +39,13 @@ const host = link([
   section(1, [type([I32, I32], [I32])]),
   section(3, [[0]]),
   section(7, [[...text("device_info"), 0, 0]]),
-  section(10, [[4, 0, 0x41, 0x7d, 0x0b]]), // returns -3: the device is unavailable
+  // `unreachable`: ABI v1 forbids device access while a module is loading, so a
+  // manifest() that calls it must fail here, as it does in the host.
+  section(10, [[3, 0, 0x00, 0x0b]]),
 ]);
 const guest = new WebAssembly.Instance(module, { luna_v1: host.exports });
 assert.ok(guest.exports.memory instanceof WebAssembly.Memory, "export memory");
+assert.ok(guest.exports.memory.buffer.byteLength <= 8 * 1024 * 1024, "the initial memory is larger than 8 MiB");
 for (const [name, params, results] of [
   ["alloc", [I32], [I32]], ["manifest", [], [I64]], ["handle", [I32, I32], [I64]],
 ]) {
@@ -40,7 +54,10 @@ for (const [name, params, results] of [
 }
 
 const packed = BigInt.asUintN(64, guest.exports.manifest());
-const manifest = Buffer.from(guest.exports.memory.buffer, Number(packed >> 32n), Number(packed & 0xffffffffn));
-assert.equal(JSON.parse(manifest).abi, 1);
+const length = Number(packed & 0xffffffffn);
+assert.ok(length > 0 && length <= 8 * 1024, "the manifest is empty or larger than 8 KiB");
+const { version, ...manifest } = JSON.parse(Buffer.from(guest.exports.memory.buffer, Number(packed >> 32n), length));
+assert.match(version, /^[A-Za-z0-9._-]{1,32}$/);
+assert.deepEqual(manifest, { id: "mctl.luna-mcp", abi: 1, permissions: ["device.read"] });
 assert.ok(!/\/Users\/|\/home\//.test(bytes.toString("latin1")), "module contains a home directory path");
 console.log(`${path}: ${bytes.length} bytes, fits ABI v1, imports luna_v1.device_info only`);
