@@ -1,0 +1,46 @@
+name: Claude PR review
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  claude-review:
+    uses: mctlhq/.github/.github/workflows/claude-review.yml@bcd78798bf86e3c419a9d54473ec9469d25dc9c9
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write
+      # The reusable job asks for it; a caller that grants less does not start.
+      actions: read
+    with:
+      allowed-bots: "mctl-claude-remote,github-actions,dependabot,mctl-agents,mctl-codex,mctl-lab-bot"
+      # The host boundary, and the scripts that prove it holds.
+      sensitive-paths: '^(contract|scripts|client)/|^guest/src/wasm\.rs$'
+      conventions: |
+        This is luna-mcp-ext, an MCP server compiled to a sandboxed WASM module
+        for the Luna host on a Yandex Station. The host lives in mctlhq/luna
+        (wasm-host) and is not in this checkout. Focus on:
+        - The ABI. contract/ABI.md is normative. A new field, import, error code
+          or meaning needs a new `abi` version, and the copy in mctlhq/luna must
+          stay identical.
+        - Isolation. The module imports luna_v1.device_info and nothing else: no
+          WASI, network, files or environment.
+        - Untrusted input. A client controls the message, and any LAN client can
+          change the device profile. Input must not cause a trap, unbounded
+          recursion or fuel use beyond the documented limit.
+        - MCP 2025-11-25 and JSON-RPC conformance. Two deviations are deliberate:
+          invalid tool arguments give -32602, and the text content is a sentence.
+        - Checks that cannot fail. client/check.mjs must assert the reason for a
+          failure, not only that there was one, and must not leave processes or
+          the token behind.
+        - No room names, serial numbers, tokens or real configuration in
+          fixtures, reports or logs.
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      CLAUDE_CODE_OAUTH_TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
