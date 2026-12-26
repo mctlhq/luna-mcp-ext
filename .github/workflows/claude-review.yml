@@ -42,7 +42,5 @@ jobs:
         - No room names, serial numbers, tokens or real configuration in
           fixtures, reports or logs.
     secrets:
-      # This repository is private and the organisation is on the Free plan, so
-      # organisation secrets do not reach it: both must be set here as well.
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       CLAUDE_CODE_OAUTH_TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
