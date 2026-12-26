@@ -11,6 +11,8 @@ use serde::{
 };
 use serde_json::Value;
 
+use crate::schema::{Check, CLIENT_CAPABILITIES, IMPLEMENTATION, META};
+
 #[derive(Deserialize)]
 pub struct Envelope {
     pub protocol_version: String,
@@ -33,7 +35,6 @@ pub struct Message {
 #[derive(Debug, PartialEq)]
 pub enum Shape {
     Text(String),
-    Number,
     Object { empty: bool },
     Other,
 }
@@ -46,7 +47,8 @@ pub enum Params {
     Other,
 }
 
-/// Every parameter that any supported method looks at.
+/// Every parameter that any supported method looks at. Of those that the server
+/// does not use it only keeps whether they have the type that MCP gives them.
 ///
 /// `task` is skipped on purpose. MCP 2025-11-25, "Task Support and Handling": a
 /// receiver that does not declare the task capability MUST process the request
@@ -57,37 +59,14 @@ pub struct Fields {
     pub arguments: Option<Shape>,
     pub cursor: Option<Shape>,
     pub protocol_version: Option<Shape>,
-    pub capabilities: Option<Capabilities>,
-    /// Whether `clientInfo` has the text fields that MCP requires.
-    pub client_info: Option<Implementation>,
-    pub meta: Option<Meta>,
-}
-
-/// `clientInfo`. The server reads none of it, so it only checks the two fields
-/// that MCP requires.
-pub struct Implementation {
-    pub valid: bool,
-}
-
-/// The client's `capabilities`. This server uses none of them, so it only checks
-/// that each known one is an object, and nothing inside them.
-pub struct Capabilities {
-    pub valid: bool,
-}
-
-/// `_meta` of any request: an object whose `progressToken`, if there is one, is
-/// a string or a number. The server sends no progress and ignores the rest.
-pub struct Meta {
-    pub valid: bool,
+    pub capabilities: Option<bool>,
+    pub client_info: Option<bool>,
+    pub meta: Option<bool>,
 }
 
 /// Visitor methods for everything that is neither an object nor a string.
-/// Numbers may have a value of their own.
 macro_rules! other {
     ($value:expr) => {
-        other!($value, $value);
-    };
-    ($value:expr, $number:expr) => {
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("any JSON value")
         }
@@ -95,13 +74,13 @@ macro_rules! other {
             Ok($value)
         }
         fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-            Ok($number)
+            Ok($value)
         }
         fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-            Ok($number)
+            Ok($value)
         }
         fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-            Ok($number)
+            Ok($value)
         }
         fn visit_unit<E>(self) -> Result<Self::Value, E> {
             Ok($value)
@@ -118,7 +97,7 @@ impl<'de> Deserialize<'de> for Shape {
         struct ShapeVisitor;
         impl<'de> Visitor<'de> for ShapeVisitor {
             type Value = Shape;
-            other!(Shape::Other, Shape::Number);
+            other!(Shape::Other);
             fn visit_str<E>(self, text: &str) -> Result<Shape, E> {
                 Ok(Shape::Text(text.into()))
             }
@@ -170,117 +149,6 @@ impl<'de> Deserialize<'de> for Message {
     }
 }
 
-impl<'de> Deserialize<'de> for Meta {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        enum Field {
-            #[serde(rename = "progressToken")]
-            ProgressToken,
-            #[serde(other)]
-            Unknown,
-        }
-        struct MetaVisitor;
-        impl<'de> Visitor<'de> for MetaVisitor {
-            type Value = Meta;
-            other!(Meta { valid: false });
-            fn visit_str<E>(self, _: &str) -> Result<Meta, E> {
-                Ok(Meta { valid: false })
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Meta, A::Error> {
-                let mut valid = true;
-                while let Some(field) = map.next_key()? {
-                    match field {
-                        Field::ProgressToken => {
-                            valid = matches!(map.next_value()?, Shape::Text(_) | Shape::Number);
-                        }
-                        Field::Unknown => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(Meta { valid })
-            }
-        }
-        deserializer.deserialize_any(MetaVisitor)
-    }
-}
-
-impl<'de> Deserialize<'de> for Capabilities {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "lowercase")]
-        enum Field {
-            Experimental,
-            Roots,
-            Sampling,
-            Elicitation,
-            Tasks,
-            /// A later revision may define it in any form.
-            #[serde(other)]
-            Unknown,
-        }
-        struct CapabilitiesVisitor;
-        impl<'de> Visitor<'de> for CapabilitiesVisitor {
-            type Value = Capabilities;
-            other!(Capabilities { valid: false });
-            fn visit_str<E>(self, _: &str) -> Result<Capabilities, E> {
-                Ok(Capabilities { valid: false })
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Capabilities, A::Error> {
-                let mut valid = true;
-                while let Some(field) = map.next_key()? {
-                    if let Field::Unknown = field {
-                        map.next_value::<IgnoredAny>()?;
-                        continue;
-                    }
-                    valid &= matches!(map.next_value()?, Shape::Object { .. });
-                }
-                Ok(Capabilities { valid })
-            }
-        }
-        deserializer.deserialize_any(CapabilitiesVisitor)
-    }
-}
-
-impl<'de> Deserialize<'de> for Implementation {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "lowercase")]
-        enum Field {
-            Name,
-            Version,
-            #[serde(other)]
-            Unknown,
-        }
-        struct ImplementationVisitor;
-        impl<'de> Visitor<'de> for ImplementationVisitor {
-            type Value = Implementation;
-            other!(Implementation { valid: false });
-            fn visit_str<E>(self, _: &str) -> Result<Implementation, E> {
-                Ok(Implementation { valid: false })
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Implementation, A::Error> {
-                let (mut name, mut version) = (false, false);
-                while let Some(field) = map.next_key()? {
-                    let known = match field {
-                        Field::Name => &mut name,
-                        Field::Version => &mut version,
-                        Field::Unknown => {
-                            map.next_value::<IgnoredAny>()?;
-                            continue;
-                        }
-                    };
-                    *known = matches!(map.next_value()?, Shape::Text(_));
-                }
-                Ok(Implementation {
-                    valid: name && version,
-                })
-            }
-        }
-        deserializer.deserialize_any(ImplementationVisitor)
-    }
-}
-
 #[derive(Deserialize)]
 enum Key {
     #[serde(rename = "name")]
@@ -315,15 +183,16 @@ impl<'de> Deserialize<'de> for Params {
                 while let Some(key) = map.next_key()? {
                     let field = match key {
                         Key::ClientInfo => {
-                            fields.client_info = Some(map.next_value()?);
+                            fields.client_info = Some(map.next_value_seed(Check(&IMPLEMENTATION))?);
                             continue;
                         }
                         Key::Meta => {
-                            fields.meta = Some(map.next_value()?);
+                            fields.meta = Some(map.next_value_seed(Check(&META))?);
                             continue;
                         }
                         Key::Capabilities => {
-                            fields.capabilities = Some(map.next_value()?);
+                            fields.capabilities =
+                                Some(map.next_value_seed(Check(&CLIENT_CAPABILITIES))?);
                             continue;
                         }
                         Key::Name => &mut fields.name,

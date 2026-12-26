@@ -3,6 +3,7 @@
 
 mod message;
 pub mod protocol;
+mod schema;
 
 #[cfg(target_arch = "wasm32")]
 mod wasm;

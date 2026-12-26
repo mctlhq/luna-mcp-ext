@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::message::{Envelope, Fields, Meta, Params, Shape};
+use crate::message::{Envelope, Fields, Params, Shape};
 
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
 pub const VERSION: &str = if cfg!(feature = "test-version") {
@@ -94,15 +94,7 @@ fn answer(envelope: Envelope, device: &dyn Device) -> Option<Value> {
             error(INVALID_REQUEST, "unsupported protocol version"),
         ));
     }
-    let result = match message.params {
-        Params::Absent => dispatch(&method, &Fields::default(), device),
-        Params::Object(Fields {
-            meta: Some(Meta { valid: false }),
-            ..
-        }) => Err(error(INVALID_PARAMS, "invalid _meta")),
-        Params::Object(params) => dispatch(&method, &params, device),
-        Params::Other => Err(error(INVALID_PARAMS, "params must be an object")),
-    };
+    let result = dispatch(&method, message.params, device);
     Some(match result {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
         Err(problem) => failure(id, problem),
@@ -117,30 +109,42 @@ fn failure(id: Value, problem: RpcError) -> Value {
     })
 }
 
-fn dispatch(method: &str, params: &Fields, device: &dyn Device) -> Result<Value, RpcError> {
-    match method {
-        "initialize" => initialize(params),
-        "ping" => Ok(json!({})),
-        "tools/list" => {
-            // There is one page, so no cursor was ever issued.
-            if params.cursor.is_some() {
-                return Err(error(INVALID_PARAMS, "unknown cursor"));
-            }
-            Ok(json!({"tools": [tool()]}))
-        }
-        "tools/call" => call(params, device),
-        _ => Err(error(METHOD_NOT_FOUND, "method not found")),
+fn dispatch(method: &str, params: Params, device: &dyn Device) -> Result<Value, RpcError> {
+    // First the method: what its parameters should be depends on it.
+    let run: fn(&Fields, &dyn Device) -> Result<Value, RpcError> = match method {
+        "initialize" => |params, _| initialize(params),
+        "ping" => |_, _| Ok(json!({})),
+        "tools/list" => |params, _| list(params),
+        "tools/call" => call,
+        _ => return Err(error(METHOD_NOT_FOUND, "method not found")),
+    };
+    let fields = match params {
+        Params::Absent => Fields::default(),
+        Params::Object(fields) => fields,
+        Params::Other => return Err(error(INVALID_PARAMS, "params must be an object")),
+    };
+    if fields.meta == Some(false) {
+        return Err(error(INVALID_PARAMS, "invalid _meta"));
     }
+    run(&fields, device)
+}
+
+fn list(params: &Fields) -> Result<Value, RpcError> {
+    // There is one page, so no cursor was ever issued.
+    if params.cursor.is_some() {
+        return Err(error(INVALID_PARAMS, "unknown cursor"));
+    }
+    Ok(json!({"tools": [tool()]}))
 }
 
 fn initialize(params: &Fields) -> Result<Value, RpcError> {
     let valid = matches!(params.protocol_version, Some(Shape::Text(_)))
-        && params.capabilities.as_ref().is_some_and(|c| c.valid)
-        && params.client_info.as_ref().is_some_and(|info| info.valid);
+        && params.capabilities == Some(true)
+        && params.client_info == Some(true);
     if !valid {
         return Err(error(
             INVALID_PARAMS,
-            "protocolVersion, capabilities and clientInfo with name and version are required",
+            "invalid protocolVersion, capabilities or clientInfo",
         ));
     }
     // Whatever the client asked for, this is the only revision offered. A
@@ -300,6 +304,28 @@ mod tests {
                 json!({"name":"t","version":"1","title":"T","icons":[]}),
                 true,
             ),
+            (
+                json!({"name":"t","version":"1","websiteUrl":"https://example.com","new":1}),
+                true,
+            ),
+            (
+                json!({"name":"t","version":"1","icons":[{"src":"a","mimeType":"b","sizes":["any"],"theme":"dark"}]}),
+                true,
+            ),
+            (json!({"name":"t","version":"1","title":5}), false),
+            (json!({"name":"t","version":"1","description":{}}), false),
+            (
+                json!({"name":"t","version":"1","icons":[{"src":"a"},{}]}),
+                false,
+            ),
+            (
+                json!({"name":"t","version":"1","icons":[{"src":"a","theme":"blue"}]}),
+                false,
+            ),
+            (
+                json!({"name":"t","version":"1","icons":[{"src":"a","sizes":[1]}]}),
+                false,
+            ),
             (json!({}), false),
             (json!({"name":"t"}), false),
             (json!({"version":"1"}), false),
@@ -327,6 +353,23 @@ mod tests {
                 true,
             ),
             (json!({"fromTheFuture":true}), true),
+            (
+                json!({
+                    "sampling":{"context":{},"tools":{"x":1}},
+                    "elicitation":{"form":{},"url":{}},
+                    "tasks":{"list":{},"cancel":{},"requests":{"sampling":{"createMessage":{}},"elicitation":{"create":{}}}},
+                    "experimental":{"a":{"b":1}},
+                }),
+                true,
+            ),
+            (json!({"roots":{"listChanged":"yes"}}), false),
+            (json!({"sampling":{"tools":true}}), false),
+            (json!({"elicitation":{"form":1}}), false),
+            (
+                json!({"tasks":{"requests":{"sampling":{"createMessage":[]}}}}),
+                false,
+            ),
+            (json!({"experimental":{"a":{},"b":1}}), false),
             (json!({"roots":false}), false),
             (json!({"sampling":{},"elicitation":null}), false),
             (json!({"experimental":[]}), false),
@@ -350,6 +393,7 @@ mod tests {
                 true,
             ),
             (json!({"progressToken":7}), true),
+            (json!({"progressToken":1.5}), false),
             (json!({"progressToken":{}}), false),
             (json!({"progressToken":null}), false),
             (json!(5), false),
@@ -377,6 +421,8 @@ mod tests {
     fn reports_protocol_errors() {
         for (method, params, code) in [
             ("nope", json!({}), METHOD_NOT_FOUND),
+            ("nope", json!([]), METHOD_NOT_FOUND),
+            ("nope", json!({"_meta":5}), METHOD_NOT_FOUND),
             ("ping", json!([]), INVALID_PARAMS),
             ("tools/list", json!({"cursor":"x"}), INVALID_PARAMS),
             ("ping", json!("text"), INVALID_PARAMS),

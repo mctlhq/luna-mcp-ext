@@ -173,17 +173,20 @@ async function stop() {
 function listeners() {
   const { pid } = running.child;
   if (process.platform !== "linux") {
-    // lsof exits with 1 when there is nothing to show.
-    let out = "";
-    try {
-      out = execFileSync("lsof", ["-nP", "-a", "-p", String(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-    } catch (error) {
-      if (error.status !== 1) throw error;
-    }
-    return out.split("\n").filter((line) => line.startsWith("n")).map((line) => line.slice(1)).sort();
+    // lsof exits with 1 both when it finds nothing and when it fails. The working
+    // directory always exists, so asking for it as well tells the two apart.
+    const out = execFileSync("lsof", ["-nP", "-p", String(pid), "-a", "-d", "cwd,0-1023", "-FftPTn"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    assert.match(out, /^fcwd$/m, "lsof cannot inspect the host");
+    // One record per descriptor; `n` holds the address and TST the state.
+    return out.split(/^f/m).filter((record) => /^TST=LISTEN$/m.test(record)).map((record) => record.match(/^n(.*)$/m)[1]).sort();
   }
   const sockets = new Set(readdirSync(`/proc/${pid}/fd`).flatMap((fd) => {
-    try { return [readlinkSync(`/proc/${pid}/fd/${fd}`)]; } catch { return []; } // closed meanwhile
+    try {
+      return [readlinkSync(`/proc/${pid}/fd/${fd}`)];
+    } catch (error) {
+      if (error.code === "ENOENT") return []; // closed meanwhile
+      throw error; // a socket that cannot be seen must not pass unnoticed
+    }
   }));
   return ["tcp", "tcp6"].flatMap((table) => readFileSync(`/proc/net/${table}`, "utf8").trim().split("\n").slice(1)
     .map((line) => line.trim().split(/\s+/))
@@ -472,9 +475,8 @@ try {
       await launch();
       const client = await connect(port);
       const denied = await client.callTool({ name: "station_status", arguments: {} });
-      assert.equal(denied.isError, true);
-      assert.match(denied.content[0].text, /device\.read/);
-      assert.ok(!JSON.stringify(denied).includes("yandexmidi"));
+      // The whole answer, so that no data can hide in another field.
+      assert.deepEqual(denied, { content: [{ type: "text", text: "Нет разрешения device.read на чтение состояния Станции." }], isError: true });
       await client.close();
       await stop();
     }

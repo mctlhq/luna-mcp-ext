@@ -45,7 +45,8 @@ const host = link([
 ]);
 const guest = new WebAssembly.Instance(module, { luna_v1: host.exports });
 assert.ok(guest.exports.memory instanceof WebAssembly.Memory, "export memory");
-assert.ok(guest.exports.memory.buffer.byteLength <= 8 * 1024 * 1024, "the initial memory is larger than 8 MiB");
+const fits = () => assert.ok(guest.exports.memory.buffer.byteLength <= 8 * 1024 * 1024, "the module needs more than 8 MiB of memory");
+fits();
 for (const [name, params, results] of [
   ["alloc", [I32], [I32]], ["manifest", [], [I64]], ["handle", [I32, I32], [I64]],
 ]) {
@@ -54,9 +55,11 @@ for (const [name, params, results] of [
 }
 
 const packed = BigInt.asUintN(64, guest.exports.manifest());
+fits(); // the host counts the growth as well
 const length = Number(packed & 0xffffffffn);
 assert.ok(length > 0 && length <= 8 * 1024, "the manifest is empty or larger than 8 KiB");
 const { version, ...manifest } = JSON.parse(Buffer.from(guest.exports.memory.buffer, Number(packed >> 32n), length));
+assert.equal(typeof version, "string", "the version is not a string");
 assert.match(version, /^[A-Za-z0-9._-]{1,32}$/);
 assert.deepEqual(manifest, { id: "mctl.luna-mcp", abi: 1, permissions: ["device.read"] });
 assert.ok(!/\/Users\/|\/home\//.test(bytes.toString("latin1")), "module contains a home directory path");
