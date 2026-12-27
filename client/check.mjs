@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
-import { request, STATUS_CODES } from "node:http";
+import { Agent, request, STATUS_CODES } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -224,22 +224,62 @@ const CALL = { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "sta
 // Every answer of the extension goes through this. A module chooses neither the status
 // nor any header, so none of its data may be there.
 const ONLY_WITH = { 401: { "www-authenticate": "Bearer" }, 405: { allow: "POST" }, 503: { "retry-after": "1" } };
-async function checked(reply) {
-  const { status } = reply;
-  const bytes = Buffer.from(await reply.clone().arrayBuffer());
-  const { date, "content-length": length, ...rest } = Object.fromEntries(reply.headers);
-  assert.equal(reply.statusText, STATUS_CODES[status]);
+const received = new Map(); // for every connection, the size of its answers so far
+async function checked(message) {
+  const { httpVersion, socket, statusCode: status, statusMessage: statusText, rawHeaders } = message;
+  const headers = new Headers(); // message.headers would drop a repeated one
+  for (let i = 0; i < rawHeaders.length; i += 2) headers.append(rawHeaders[i], rawHeaders[i + 1]);
+  const { date, "content-length": length, ...rest } = Object.fromEntries(headers);
+  assert.deepEqual([httpVersion, statusText], ["1.1", STATUS_CODES[status]]);
   assert.equal(date, new Date(date).toUTCString());
   assert.ok(Math.abs(Date.now() - Date.parse(date)) < 60_000, `the answer is dated ${date}`);
-  assert.equal(length, String(bytes.length));
   const json = { "content-type": "application/json", "cache-control": "no-store", ...ONLY_WITH[status] };
   assert.deepEqual(rest, status === 202 ? {} : json);
+  assert.ok(Number(length) <= 1 << 20, `the answer has ${length} bytes`);
+  const bytes = Buffer.concat(await message.toArray());
+  assert.equal(length, String(bytes.length));
   // The parsed answer shows neither a byte order mark nor a repeated key.
-  const plain = status === 202 ? "" : JSON.stringify(JSON.parse(bytes.toString()));
+  let plain = "";
+  if (status !== 202) {
+    // The parser's own message would quote the body.
+    try { plain = JSON.stringify(JSON.parse(bytes.toString())); } catch { assert.fail("the body is not JSON"); }
+  }
   assert.ok(bytes.equals(Buffer.from(plain)), "the body is not plain JSON");
+  // node:http says nothing about bytes that follow an answer, so count them.
+  const lines = [`HTTP/${httpVersion} ${status} ${statusText}`];
+  for (let i = 0; i < rawHeaders.length; i += 2) lines.push(`${rawHeaders[i]}: ${rawHeaders[i + 1]}`);
+  const end = (received.get(socket) ?? 0) + Buffer.byteLength(lines.join("\r\n") + "\r\n\r\n", "latin1") + bytes.length;
+  assert.equal(socket.bytesRead, end, "more came than the answers");
+  received.set(socket, end);
+  return new Response(bytes, { status, statusText, headers });
+}
+
+// Stands in for fetch(), which hides a part of what a host sends: it follows
+// redirects and drops 1xx answers. The client asks through this as well. It ignores
+// what happens to its GET, so step() looks at `faults`, and leave() waits for `open`.
+const agent = new Agent({ keepAlive: true });
+const faults = [], open = new Set();
+function ask(target, { method = "GET", headers, body } = {}) {
+  const reply = new Promise((done, fail) => {
+    const sent = request(target, { agent, method, headers: Object.fromEntries(new Headers(headers)), signal: AbortSignal.timeout(10_000) });
+    const early = ({ statusCode }) => { fail(new Error(`${statusCode} came before the answer`)); sent.destroy(); };
+    sent.on("error", fail).on("information", early).on("upgrade", (message, socket) => { early(message); socket.destroy(); });
+    sent.on("response", (message) => checked(message).then(done, (error) => { fail(error); sent.destroy(); }));
+    sent.end(body);
+  }).then(async (answer) => {
+    // Nothing but POST is served, whoever asks.
+    if (method !== "POST") await refuses(answer.clone(), 405, "only POST is supported");
+    return answer;
+  });
+  open.add(reply);
+  reply.catch((error) => { if (error.code !== "ECONNREFUSED") faults.push(error); }).finally(() => open.delete(reply));
   return reply;
 }
-const ask = async (...request) => checked(await fetch(...request));
+
+async function leave(client) {
+  await Promise.allSettled(open);
+  await client.close();
+}
 
 function post(port, body = CALL, headers = {}, send = ask) {
   const all = {
@@ -255,7 +295,7 @@ function post(port, body = CALL, headers = {}, send = ask) {
 // start takes (A2 measures that: tens of milliseconds).
 async function staysClosed(port) {
   for (const end = performance.now() + 1000; performance.now() < end; await sleep(50)) {
-    await assert.rejects(post(port), (error) => error.cause?.code === "ECONNREFUSED");
+    await assert.rejects(post(port), (error) => error.code === "ECONNREFUSED");
   }
   // A host that has exited refuses connections as well.
   assert.deepEqual([running.child.exitCode, running.child.signalCode], [null, null], "the host has exited");
@@ -268,7 +308,7 @@ async function reports(port, version) {
   const client = await connect(port);
   assert.equal(client.getServerVersion().version, version);
   assert.equal((await client.callTool({ name: "station_status", arguments: {} })).isError, false);
-  await client.close();
+  await leave(client);
 }
 
 // A correct answer with the station's data: 200 alone could be a tool error.
@@ -314,6 +354,13 @@ async function step(id, title, run) {
   try {
     await run();
     await stop();
+    if (faults.length) throw faults[0];
+    // More may have come after the last answer. The host has gone, so every
+    // connection ends, and then its count is final.
+    for (const [socket, end] of received) {
+      for (const limit = performance.now() + 2000; !socket.destroyed && performance.now() < limit; await sleep(5));
+      assert.equal(socket.bytesRead, end, "more came than the answers");
+    }
     results[id] = "PASS";
   } catch (error) {
     results[id] = "FAIL";
@@ -322,6 +369,8 @@ async function step(id, title, run) {
     if (error?.cause) console.error(redact(`cause: ${error.cause.stack ?? error.cause}`));
     await stop().catch((problem) => console.error(redact(problem.message)));
   }
+  faults.length = 0;
+  received.clear();
   console.log(`${id} ${results[id]} ${title}`);
 }
 
@@ -404,7 +453,7 @@ try {
     assert.deepEqual([repeated.status, await repeated.json()], [200, { jsonrpc: "2.0", id: 1, result: {} }]);
     const note = await post(port, { jsonrpc: "2.0", method: "notifications/initialized" });
     assert.deepEqual([note.status, await note.text()], [202, ""]);
-    await refuses(await ask(url(port), { headers: { authorization: `Bearer ${token}` } }), 405, "only POST is supported");
+    await ask(url(port), { headers: { authorization: `Bearer ${token}` } }); // refused with 405, see ask()
     // Valid messages close to the size and depth limits are served, too.
     const many = (unit) => Array.from({ length: Math.floor(64_000 / (JSON.stringify(unit).length + 1)) }, () => unit);
     const nested = (depth) => JSON.parse("[".repeat(depth) + "]".repeat(depth));
@@ -456,7 +505,7 @@ try {
       requireStatus(later, STATES[0]);
       assert.ok(later.structuredContent.uptime_s > last.structuredContent.uptime_s, "the uptime stands still");
     }
-    await client.close();
+    await leave(client);
     listensOnlyOn(port); // nor does it open a port later
     await lunaStillWorks();
   });
@@ -502,25 +551,9 @@ try {
       [{ accept: "application/json" }, 406, "Accept must list application/json and text/event-stream"],
       [{ "content-type": "text/plain" }, 415, "Content-Type must be application/json"],
     ]) await refuses(await post(port, CALL, headers), ...refusal);
-    // DNS rebinding. fetch() drops a Host header, node:http sends it.
+    // DNS rebinding.
     for (const host of [`127.0.0.1:${port}`, `evil.example:${port}`]) {
-      const reply = await new Promise((done, fail) => {
-        const body = JSON.stringify(CALL);
-        request(url(port), { method: "POST", agent: false, headers: {
-          host, ...bearer(token), "content-type": "application/json", "content-length": Buffer.byteLength(body),
-          accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-11-25",
-        } }, async (message) => {
-          try {
-            const chunks = await message.toArray();
-            // message.headers would drop a repeated header.
-            const headers = new Headers();
-            for (let i = 0; i < message.rawHeaders.length; i += 2) headers.append(message.rawHeaders[i], message.rawHeaders[i + 1]);
-            assert.equal(headers.get("connection"), "close"); // agent: false asked for it
-            headers.delete("connection");
-            done(await checked(new Response(Buffer.concat(chunks), { status: message.statusCode, statusText: message.statusMessage, headers })));
-          } catch (error) { fail(error); }
-        }).once("error", fail).end(body);
-      });
+      const reply = await post(port, CALL, { host });
       if (host.startsWith("evil")) await refuses(reply, 403, "Host is not allowed");
       else await serves(reply);
     }
@@ -533,7 +566,7 @@ try {
       const denied = await client.callTool({ name: "station_status", arguments: {} });
       // The whole answer, so that no data can hide in another field.
       assert.deepEqual(denied, { content: [{ type: "text", text: "Нет разрешения device.read на чтение состояния Станции." }], isError: true });
-      await client.close();
+      await leave(client);
       await stop();
     }
     install(hostile("escape"));
