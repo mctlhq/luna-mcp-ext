@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
-import { request } from "node:http";
+import { request, STATUS_CODES } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -47,8 +47,9 @@ let running;
 // One buffer per stream of every host: chunks of two streams may alternate, and
 // a token cut in two by the other stream would go unnoticed.
 const allLogs = [];
-// What a host printed goes to the terminal only through this.
-const redact = (value) => String(value).replaceAll(token, "<token>").replaceAll(wrongToken, "<wrong token>");
+// What a host printed goes to the terminal only through this. Colours go first:
+// assert colours single characters of a difference, which would split a token.
+const redact = (value) => String(value).replace(/\x1b\[[0-9;]*m/g, "").replaceAll(token, "<token>").replaceAll(wrongToken, "<wrong token>");
 
 // Leave neither the host nor the token behind, whatever ends this process.
 process.on("exit", () => {
@@ -174,8 +175,9 @@ function listeners() {
   const { pid } = running.child;
   if (process.platform !== "linux") {
     // lsof exits with 1 both when it finds nothing and when it fails. The working
-    // directory always exists, so asking for it as well tells the two apart.
-    const out = execFileSync("lsof", ["-nP", "-p", String(pid), "-a", "-d", "cwd,0-1023", "-FftPTn"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    // directory always exists, so finding it as well tells the two apart. No -d:
+    // a range of descriptors would hide a listener above it.
+    const out = execFileSync("lsof", ["-nP", "-p", String(pid), "-FftPTn"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
     assert.match(out, /^fcwd$/m, "lsof cannot inspect the host");
     // One record per descriptor; `n` holds the address and TST the state.
     return out.split(/^f/m).filter((record) => /^TST=LISTEN$/m.test(record)).map((record) => record.match(/^n(.*)$/m)[1]).sort();
@@ -251,6 +253,22 @@ async function serves(reply) {
   assert.equal(result.structuredContent.architecture, "aarch64");
 }
 
+// A refusal is compared as a whole, headers and text, so that no data can hide in
+// it. The text is compared too because JSON.parse drops a repeated key.
+const REFUSED = -32000, INTERNAL_ERROR = -32603;
+async function refuses(reply, status, message, { code = REFUSED, id, headers = {} } = {}) {
+  const text = await reply.text();
+  const { date, "content-length": length, ...rest } = Object.fromEntries(reply.headers);
+  assert.equal(reply.status, status, `expected ${status} "${message}", got ${reply.status}: ${text}`);
+  assert.equal(reply.statusText, STATUS_CODES[status]);
+  assert.equal(date, new Date(date).toUTCString());
+  const body = JSON.parse(text);
+  assert.deepEqual(body, { jsonrpc: "2.0", error: { code, message }, ...(id === undefined ? {} : { id }) });
+  assert.equal(text, JSON.stringify(body));
+  assert.deepEqual(rest, { "content-type": "application/json", "cache-control": "no-store", ...headers });
+}
+const UNAVAILABLE = [503, "the extension module is not available", { headers: { "retry-after": "1" } }];
+
 // The host logs before it answers, but the pipe may deliver the line later.
 async function logged(pattern, name) {
   for (const end = performance.now() + 2000; !pattern.test(running.log); await sleep(10)) {
@@ -282,6 +300,8 @@ async function step(id, title, run) {
   } catch (error) {
     results[id] = "FAIL";
     console.error(redact(error?.stack ?? error));
+    // fetch() says only "fetch failed" and keeps the reason here.
+    if (error?.cause) console.error(redact(`cause: ${error.cause.stack ?? error.cause}`));
     await stop().catch((problem) => console.error(redact(problem.message)));
   }
   console.log(`${id} ${results[id]} ${title}`);
@@ -292,6 +312,8 @@ function requireStatus(result, state) {
   const { uptime_s, ...rest } = result.structuredContent;
   const { uptime_s: expected, ...profile } = state;
   assert.deepEqual(rest, profile);
+  // null and "7" would pass the comparisons alone.
+  assert.ok(Number.isInteger(uptime_s), "the uptime is not an integer");
   if (isLuna) assert.ok(uptime_s >= 0 && uptime_s < 120);
   else assert.equal(uptime_s, expected);
   assert.match(result.content[0].text, new RegExp(`^${state.model}, ${state.architecture}\\. Luna работает ${uptime_s} секунд[уы]?\\.$`));
@@ -357,14 +379,14 @@ try {
     const unknown = await (await post(port, { jsonrpc: "2.0", id: "u", method: "resources/list" })).json();
     assert.deepEqual([unknown.id, unknown.error.code], ["u", -32601]);
     const broken = await post(port, "{");
-    assert.deepEqual([broken.status, (await broken.json()).error.code], [400, -32700]);
+    await refuses(broken, 400, "the body is not valid JSON", { code: -32700 });
     const typeless = await post(port, { jsonrpc: "2.0", id: 1, method: 5 });
-    assert.deepEqual([typeless.status, (await typeless.json()).error.code], [400, -32600]);
+    await refuses(typeless, 400, "not a valid JSON-RPC message", { code: -32600 });
     const repeated = await post(port, '{"jsonrpc":"2.0","id":1,"method":"nope","method":"ping"}');
     assert.deepEqual([repeated.status, await repeated.json()], [200, { jsonrpc: "2.0", id: 1, result: {} }]);
     const note = await post(port, { jsonrpc: "2.0", method: "notifications/initialized" });
     assert.deepEqual([note.status, await note.text()], [202, ""]);
-    assert.equal((await fetch(url(port), { headers: { authorization: `Bearer ${token}` } })).status, 405);
+    await refuses(await fetch(url(port), { headers: { authorization: `Bearer ${token}` } }), 405, "only POST is supported", { headers: { allow: "POST" } });
     // Valid messages close to the size and depth limits are served, too.
     const many = (unit) => Array.from({ length: Math.floor(64_000 / (JSON.stringify(unit).length + 1)) }, () => unit);
     const nested = (depth) => JSON.parse("[".repeat(depth) + "]".repeat(depth));
@@ -395,9 +417,11 @@ try {
     // The longest answer with the longest id fits; a longer id is refused.
     for (const [length, status] of [[1024, 200], [1025, 400], [65_400, 400]]) {
       const reply = await post(port, { jsonrpc: "2.0", id: "x".repeat(length), method: "tools/list" });
-      assert.equal(reply.status, status, `id of ${length} characters`);
-      if (status === 200) assert.equal((await reply.json()).id.length, length);
-      else assert.equal((await reply.json()).error.code, -32600);
+      if (status !== 200) await refuses(reply, status, "id is longer than 1024 bytes", { code: -32600 });
+      else {
+        assert.equal(reply.status, status, `id of ${length} characters`);
+        assert.equal((await reply.json()).id.length, length);
+      }
     }
     if (!isLuna) {
       rmSync(join(root, "station.json"));
@@ -411,6 +435,7 @@ try {
     if (isLuna) {
       await sleep(1100);
       const later = await client.callTool({ name: "station_status", arguments: {} });
+      requireStatus(later, STATES[0]);
       assert.ok(later.structuredContent.uptime_s > last.structuredContent.uptime_s, "the uptime stands still");
     }
     await client.close();
@@ -428,9 +453,7 @@ try {
       await launch();
       await logged(/WASM extension is unavailable/, "A3");
       await logged(reason, "A3");
-      const reply = await post(port);
-      assert.equal(reply.status, 503);
-      assert.ok(!("result" in await reply.json()));
+      await refuses(await post(port), ...UNAVAILABLE);
       await assert.rejects(connect(port), (error) => error.code === 503);
       await lunaStillWorks();
       await stop();
@@ -451,22 +474,36 @@ try {
   await step("A5", "strangers and forbidden access are refused", async () => {
     await launch();
     const bearer = (value) => ({ authorization: `Bearer ${value}` });
-    for (const [headers, status] of [
-      [{ authorization: undefined }, 401], [bearer(wrongToken), 401],
-      [bearer(token[0]), 401], [bearer(token.slice(0, -1)), 401], [bearer(`${token}x`), 401],
-      [{ origin: "https://evil.example" }, 403], [{ origin: "null" }, 403],
-      [{ "mcp-protocol-version": "2024-11-05" }, 400], [{ accept: "application/json" }, 406], [{ "content-type": "text/plain" }, 415],
-    ]) assert.equal((await post(port, CALL, headers)).status, status, redact(JSON.stringify(headers)));
+    const stranger = [401, "a valid bearer token is required", { headers: { "www-authenticate": "Bearer" } }];
+    for (const [headers, ...refusal] of [
+      [{ authorization: undefined }, ...stranger], [bearer(wrongToken), ...stranger],
+      [bearer(token[0]), ...stranger], [bearer(token.slice(0, -1)), ...stranger], [bearer(`${token}x`), ...stranger],
+      [{ origin: "https://evil.example" }, 403, "Origin is not allowed"], [{ origin: "null" }, 403, "Origin is not allowed"],
+      [{ "mcp-protocol-version": "2024-11-05" }, 400, "unsupported MCP-Protocol-Version"],
+      [{ accept: "application/json" }, 406, "Accept must list application/json and text/event-stream"],
+      [{ "content-type": "text/plain" }, 415, "Content-Type must be application/json"],
+    ]) await refuses(await post(port, CALL, headers), ...refusal);
     // DNS rebinding. fetch() drops a Host header, node:http sends it.
-    for (const [host, status] of [[`127.0.0.1:${port}`, 200], [`evil.example:${port}`, 403]]) {
-      const actual = await new Promise((done, fail) => {
+    for (const host of [`127.0.0.1:${port}`, `evil.example:${port}`]) {
+      const reply = await new Promise((done, fail) => {
         const body = JSON.stringify(CALL);
         request(url(port), { method: "POST", agent: false, headers: {
           host, ...bearer(token), "content-type": "application/json", "content-length": Buffer.byteLength(body),
           accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-11-25",
-        } }, (reply) => reply.resume().once("end", () => done(reply.statusCode))).once("error", fail).end(body);
+        } }, async (message) => {
+          try {
+            const chunks = await message.toArray();
+            // message.headers would drop a repeated header.
+            const headers = new Headers();
+            for (let i = 0; i < message.rawHeaders.length; i += 2) headers.append(message.rawHeaders[i], message.rawHeaders[i + 1]);
+            assert.equal(headers.get("connection"), "close"); // agent: false asked for it
+            headers.delete("connection");
+            done(new Response(Buffer.concat(chunks), { status: message.statusCode, statusText: message.statusMessage, headers }));
+          } catch (error) { fail(error); }
+        }).once("error", fail).end(body);
       });
-      assert.equal(actual, status, host);
+      if (host.startsWith("evil")) await refuses(reply, 403, "Host is not allowed");
+      else await serves(reply);
     }
     await stop();
     // Either missing permission is enough to refuse.
@@ -484,7 +521,7 @@ try {
     configure(port);
     await launch();
     await logged(/import that ABI v1 does not define/, "A5");
-    assert.equal((await post(port)).status, 503);
+    await refuses(await post(port), ...UNAVAILABLE);
   });
 
   if (isLuna) await step("port", "a port that Luna itself uses costs only the extension", async () => {
@@ -512,7 +549,8 @@ try {
         const begin = performance.now();
         const reply = await post(port);
         const took = performance.now() - begin;
-        assert.ok(reply.status === status || (name === "loop" && reply.status === 504), `${name}: ${reply.status}`);
+        if (status === 503) await refuses(reply, ...UNAVAILABLE);
+        else await refuses(reply, name === "loop" && reply.status === 504 ? 504 : status, "the extension module failed", { code: INTERNAL_ERROR, id: CALL.id });
         assert.ok(took < 3000, `${name} took ${took} ms`);
         if (name === "loop") measured.loopMs = Math.round(took);
       }
@@ -544,10 +582,10 @@ try {
     const at = (q) => Number(times[Math.floor(q * (times.length - 1))].toFixed(2));
     Object.assign(measured, { requests: times.length, p50Ms: at(0.5), p95Ms: at(0.95), maxMs: at(1), rssBeforeKb: before, rssAfterKb: after });
     if (before) assert.ok(after.VmRSS - before.VmRSS < 8192, `memory grew by ${after.VmRSS - before.VmRSS} KiB`);
-    const burst = await Promise.all(Array.from({ length: 200 }, async () => {
+    // Below 128: macOS queues no more new connections and resets the rest.
+    const burst = await Promise.all(Array.from({ length: 100 }, async () => {
       const reply = await post(port);
-      assert.equal(reply.headers.get("retry-after"), reply.status === 503 ? "1" : null);
-      if (reply.status === 503) await reply.arrayBuffer();
+      if (reply.status === 503) await refuses(reply, 503, "too many requests are waiting", { headers: { "retry-after": "1" } });
       else await serves(reply);
       return reply.status;
     }));
