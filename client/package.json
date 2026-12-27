@@ -1,0 +1,8 @@
+{
+  "name": "luna-mcp-check-client",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Local acceptance client for the Luna MCP extension, built on the official MCP SDK",
+  "dependencies": { "@modelcontextprotocol/sdk": "1.32.3" }
+}
