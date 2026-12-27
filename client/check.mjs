@@ -8,7 +8,7 @@
 // With `--host luna` run it where no other Luna is running: Luna replaces an
 // older instance of itself on the same machine.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { request, STATUS_CODES } from "node:http";
@@ -47,8 +47,9 @@ let running;
 // One buffer per stream of every host: chunks of two streams may alternate, and
 // a token cut in two by the other stream would go unnoticed.
 const allLogs = [];
-// What a host printed goes to the terminal only through this. Colours go first:
-// assert colours single characters of a difference, which would split a token.
+// What a host printed goes to the terminal only through this. In colour, assert mixes
+// the characters of both values in one line, and a token there would go unnoticed.
+process.env.FORCE_COLOR = "0";
 const redact = (value) => String(value).replace(/\x1b\[[0-9;]*m/g, "").replaceAll(token, "<token>").replaceAll(wrongToken, "<wrong token>");
 
 // Leave neither the host nor the token behind, whatever ends this process.
@@ -170,15 +171,20 @@ async function stop() {
   assert.ok(clean, "the host left a process behind that holds its output");
 }
 
-// Every TCP address the host listens on, as "address:port".
+// Every TCP address the host process listens on, as "address:port".
 function listeners() {
   const { pid } = running.child;
   if (process.platform !== "linux") {
-    // lsof exits with 1 both when it finds nothing and when it fails. The working
-    // directory always exists, so finding it as well tells the two apart. No -d:
-    // a range of descriptors would hide a listener above it.
-    const out = execFileSync("lsof", ["-nP", "-p", String(pid), "-FftPTn"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    // No -d: a range of descriptors would hide a listener above it.
+    const { error, status, stdout: out, stderr } = spawnSync("lsof", ["-nP", "-p", String(pid), "-FftPTn"], { encoding: "utf8" });
+    // An incomplete list must not pass. lsof reports what it could not read as a
+    // warning, or as a record named "... info error: ..." while it still exits with 0.
+    // The working directory always exists, so a list without it is not complete.
+    // A mounted volume that cannot be read has nothing to do with the host's ports.
+    const warnings = stderr?.replace(/^lsof: WARNING: can't stat\(\) .*\n +Output information may be incomplete\.\n +assuming "dev=.*" from mount table\n/gm, "");
+    assert.deepEqual([error, status, warnings], [undefined, 0, ""], "lsof cannot inspect the host");
     assert.match(out, /^fcwd$/m, "lsof cannot inspect the host");
+    assert.doesNotMatch(out, /^n.* info error: /m, "lsof cannot inspect the host");
     // One record per descriptor; `n` holds the address and TST the state.
     return out.split(/^f/m).filter((record) => /^TST=LISTEN$/m.test(record)).map((record) => record.match(/^n(.*)$/m)[1]).sort();
   }
@@ -209,19 +215,39 @@ const url = (port) => new URL(`http://127.0.0.1:${port}/extensions/mcp`);
 
 async function connect(port) {
   const client = new Client({ name: "luna-mcp-check", version: "0.1.0" });
-  await client.connect(new StreamableHTTPClientTransport(url(port), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+  await client.connect(new StreamableHTTPClientTransport(url(port), { fetch: ask, requestInit: { headers: { authorization: `Bearer ${token}` } } }));
   return client;
 }
 
 const CALL = { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "station_status", arguments: {} } };
 
-function post(port, body = CALL, headers = {}) {
+// Every answer of the extension goes through this. A module chooses neither the status
+// nor any header, so none of its data may be there.
+const ONLY_WITH = { 401: { "www-authenticate": "Bearer" }, 405: { allow: "POST" }, 503: { "retry-after": "1" } };
+async function checked(reply) {
+  const { status } = reply;
+  const bytes = Buffer.from(await reply.clone().arrayBuffer());
+  const { date, "content-length": length, ...rest } = Object.fromEntries(reply.headers);
+  assert.equal(reply.statusText, STATUS_CODES[status]);
+  assert.equal(date, new Date(date).toUTCString());
+  assert.ok(Math.abs(Date.now() - Date.parse(date)) < 60_000, `the answer is dated ${date}`);
+  assert.equal(length, String(bytes.length));
+  const json = { "content-type": "application/json", "cache-control": "no-store", ...ONLY_WITH[status] };
+  assert.deepEqual(rest, status === 202 ? {} : json);
+  // The parsed answer shows neither a byte order mark nor a repeated key.
+  const plain = status === 202 ? "" : JSON.stringify(JSON.parse(bytes.toString()));
+  assert.ok(bytes.equals(Buffer.from(plain)), "the body is not plain JSON");
+  return reply;
+}
+const ask = async (...request) => checked(await fetch(...request));
+
+function post(port, body = CALL, headers = {}, send = ask) {
   const all = {
     authorization: `Bearer ${token}`, "content-type": "application/json",
     accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-11-25", ...headers,
   };
   for (const name of Object.keys(all)) if (all[name] === undefined) delete all[name];
-  return fetch(url(port), { method: "POST", headers: all, body: typeof body === "string" ? body : JSON.stringify(body) });
+  return send(url(port), { method: "POST", headers: all, body: typeof body === "string" ? body : JSON.stringify(body) });
 }
 
 // The extension starts in the background, after Luna is ready, and a host that
@@ -253,21 +279,13 @@ async function serves(reply) {
   assert.equal(result.structuredContent.architecture, "aarch64");
 }
 
-// A refusal is compared as a whole, headers and text, so that no data can hide in
-// it. The text is compared too because JSON.parse drops a repeated key.
+// A refusal is compared as a whole, so that no data can hide in it.
 const REFUSED = -32000, INTERNAL_ERROR = -32603;
-async function refuses(reply, status, message, { code = REFUSED, id, headers = {} } = {}) {
-  const text = await reply.text();
-  const { date, "content-length": length, ...rest } = Object.fromEntries(reply.headers);
-  assert.equal(reply.status, status, `expected ${status} "${message}", got ${reply.status}: ${text}`);
-  assert.equal(reply.statusText, STATUS_CODES[status]);
-  assert.equal(date, new Date(date).toUTCString());
-  const body = JSON.parse(text);
-  assert.deepEqual(body, { jsonrpc: "2.0", error: { code, message }, ...(id === undefined ? {} : { id }) });
-  assert.equal(text, JSON.stringify(body));
-  assert.deepEqual(rest, { "content-type": "application/json", "cache-control": "no-store", ...headers });
+async function refuses(reply, status, message, { code = REFUSED, id } = {}) {
+  const body = { jsonrpc: "2.0", error: { code, message }, ...(id === undefined ? {} : { id }) };
+  assert.deepEqual([reply.status, await reply.json()], [status, body]);
 }
-const UNAVAILABLE = [503, "the extension module is not available", { headers: { "retry-after": "1" } }];
+const UNAVAILABLE = [503, "the extension module is not available"];
 
 // The host logs before it answers, but the pipe may deliver the line later.
 async function logged(pattern, name) {
@@ -283,7 +301,7 @@ async function lunaStillWorks() {
   }
   // The main listener, which may face the LAN, never gets the new route. This is
   // the same complete request that the extension's own listener answers.
-  assert.equal((await post(running.lunaPort)).status, 404);
+  assert.equal((await post(running.lunaPort, CALL, {}, fetch)).status, 404);
 }
 
 function rssKb() {
@@ -386,7 +404,7 @@ try {
     assert.deepEqual([repeated.status, await repeated.json()], [200, { jsonrpc: "2.0", id: 1, result: {} }]);
     const note = await post(port, { jsonrpc: "2.0", method: "notifications/initialized" });
     assert.deepEqual([note.status, await note.text()], [202, ""]);
-    await refuses(await fetch(url(port), { headers: { authorization: `Bearer ${token}` } }), 405, "only POST is supported", { headers: { allow: "POST" } });
+    await refuses(await ask(url(port), { headers: { authorization: `Bearer ${token}` } }), 405, "only POST is supported");
     // Valid messages close to the size and depth limits are served, too.
     const many = (unit) => Array.from({ length: Math.floor(64_000 / (JSON.stringify(unit).length + 1)) }, () => unit);
     const nested = (depth) => JSON.parse("[".repeat(depth) + "]".repeat(depth));
@@ -439,6 +457,7 @@ try {
       assert.ok(later.structuredContent.uptime_s > last.structuredContent.uptime_s, "the uptime stands still");
     }
     await client.close();
+    listensOnlyOn(port); // nor does it open a port later
     await lunaStillWorks();
   });
 
@@ -474,7 +493,7 @@ try {
   await step("A5", "strangers and forbidden access are refused", async () => {
     await launch();
     const bearer = (value) => ({ authorization: `Bearer ${value}` });
-    const stranger = [401, "a valid bearer token is required", { headers: { "www-authenticate": "Bearer" } }];
+    const stranger = [401, "a valid bearer token is required"];
     for (const [headers, ...refusal] of [
       [{ authorization: undefined }, ...stranger], [bearer(wrongToken), ...stranger],
       [bearer(token[0]), ...stranger], [bearer(token.slice(0, -1)), ...stranger], [bearer(`${token}x`), ...stranger],
@@ -498,7 +517,7 @@ try {
             for (let i = 0; i < message.rawHeaders.length; i += 2) headers.append(message.rawHeaders[i], message.rawHeaders[i + 1]);
             assert.equal(headers.get("connection"), "close"); // agent: false asked for it
             headers.delete("connection");
-            done(new Response(Buffer.concat(chunks), { status: message.statusCode, statusText: message.statusMessage, headers }));
+            done(await checked(new Response(Buffer.concat(chunks), { status: message.statusCode, statusText: message.statusMessage, headers })));
           } catch (error) { fail(error); }
         }).once("error", fail).end(body);
       });
@@ -585,7 +604,7 @@ try {
     // Below 128: macOS queues no more new connections and resets the rest.
     const burst = await Promise.all(Array.from({ length: 100 }, async () => {
       const reply = await post(port);
-      if (reply.status === 503) await refuses(reply, 503, "too many requests are waiting", { headers: { "retry-after": "1" } });
+      if (reply.status === 503) await refuses(reply, 503, "too many requests are waiting");
       else await serves(reply);
       return reply.status;
     }));
@@ -596,6 +615,7 @@ try {
     if (before) assert.ok(measured.rssAfterBurstKb.VmRSS - before.VmRSS < 16384);
     else measured.memoryCheck = "NOT RUN: resident memory is read from /proc";
     await serves(await post(port));
+    listensOnlyOn(port);
     await lunaStillWorks();
   });
 
