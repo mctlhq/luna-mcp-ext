@@ -58,7 +58,15 @@ const packed = BigInt.asUintN(64, guest.exports.manifest());
 fits(); // the host counts the growth as well
 const length = Number(packed & 0xffffffffn);
 assert.ok(length > 0 && length <= 8 * 1024, "the manifest is empty or larger than 8 KiB");
-const { version, ...manifest } = JSON.parse(Buffer.from(guest.exports.memory.buffer, Number(packed >> 32n), length));
+const start = Number(packed >> 32n), memory = guest.exports.memory.buffer;
+// The host refuses both a range outside memory and text that is not UTF-8.
+assert.ok(start + length <= memory.byteLength, "the manifest reaches past the end of memory");
+const manifestText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(new Uint8Array(memory, start, length));
+const parsed = JSON.parse(manifestText);
+const { version, ...manifest } = parsed;
+// The host refuses a repeated key and 1.0 for 1; JSON.parse accepts both. The
+// guest writes compact JSON, so writing it again must give the same text.
+assert.equal(JSON.stringify(parsed), manifestText, "the manifest repeats a key or is not compact JSON");
 assert.equal(typeof version, "string", "the version is not a string");
 assert.match(version, /^[A-Za-z0-9._-]{1,32}$/);
 assert.deepEqual(manifest, { id: "mctl.luna-mcp", abi: 1, permissions: ["device.read"] });
